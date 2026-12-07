@@ -1,0 +1,37 @@
+name: NSE All-Stocks Hot Scanner
+
+on:
+  schedule:
+    - cron: "*/15 4-9 * * 1-5" # 9:30 AM - 3:29 PM IST (Mon-Fri)
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Send test alert immediately (true/false)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Run Full NSE Scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
+        run: python scanner.py
+      - name: Save daily alert log and refreshed NSE symbol cache
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          [ -f sent_today.json ] && git add sent_today.json
+          [ -f symbols_cache.json ] && git add symbols_cache.json
+          git diff --staged --quiet || (git commit -m "chore: daily NSE list & alert log update" && git push)
