@@ -23,14 +23,16 @@ STATE_FILE = Path("sent_today.json")
 CACHE_FILE = Path("symbols_cache.json")
 UNIVERSE_TAG = "NIFTY500"
 
-# Clean, liquid, actionable breakout filters
+# 1-Week Swing Momentum Criteria
 MIN_PRICE = 50.0
 MAX_PRICE = 1000.0
-MIN_PCT_CHANGE = 2.5
-MAX_PCT_CHANGE = 9.0            # Already +10-15% bhaage hue circuit stocks ignore
+MIN_PCT_CHANGE = 2.0
+MAX_PCT_CHANGE = 8.5            # Avoid already-exhausted / upper-circuit moves
 MIN_VOL_RATIO = 1.5
-MIN_AVG_DAILY_VOL = 300_000     # High liquidity (min 3 lakh shares/day avg)
-MIN_DAILY_TURNOVER = 250_000_000  # Min Rs 25 Cr avg daily turnover (no junk/micro-caps)
+MIN_RSI = 55.0                  # Momentum building
+MAX_RSI = 72.0                  # Not overbought yet (room to run for 1 week)
+MIN_AVG_DAILY_VOL = 300_000
+MIN_DAILY_TURNOVER = 250_000_000  # Min Rs 25 Cr avg daily turnover
 BATCH_SIZE = 100
 
 HEADERS = {
@@ -41,7 +43,6 @@ HEADERS = {
     "Accept": "text/csv,text/plain,*/*",
 }
 
-# Dynamic Nifty 500 list (daily refreshed from official NSE)
 NIFTY500_URLS = [
     "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
     "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
@@ -107,7 +108,6 @@ def get_dynamic_symbols() -> list[str]:
 
     if cached_symbols:
         return cached_symbols
-
     raise RuntimeError("Could not fetch NSE symbol list.")
 
 
@@ -151,127 +151,4 @@ def send_telegram(msg: str):
         },
         timeout=15,
     )
-    resp.raise_for_status()
-
-
-def scan_stocks():
-    symbols = get_dynamic_symbols()
-    progress = get_market_progress()
-    sent_today = load_sent_today()
-    hot_hits, all_movers = [], []
-
-    for idx in range(0, len(symbols), BATCH_SIZE):
-        batch = symbols[idx : idx + BATCH_SIZE]
-        try:
-            data = yf.download(
-                batch,
-                period="1mo",
-                interval="1d",
-                group_by="ticker",
-                progress=False,
-                threads=True,
-            )
-        except Exception:
-            continue
-
-        if data.empty:
-            continue
-
-        is_multi = isinstance(data.columns, pd.MultiIndex)
-        available = set(data.columns.get_level_values(0)) if is_multi else {batch[0]}
-
-        for sym in batch:
-            if sym not in available:
-                continue
-            try:
-                df = (data[sym] if is_multi else data).dropna(
-                    subset=["Close", "High", "Volume"]
-                )
-                if len(df) < 10:
-                    continue
-
-                today_row = df.iloc[-1]
-                prev_close = float(df.iloc[-2]["Close"])
-                ltp = float(today_row["Close"])
-                day_high = float(today_row["High"])
-                if prev_close <= 0 or day_high <= 0:
-                    continue
-
-                if not (MIN_PRICE <= ltp <= MAX_PRICE):
-                    continue
-
-                avg_vol = float(df["Volume"].iloc[-21:-1].mean())
-                avg_turnover = avg_vol * ltp
-                if avg_vol < MIN_AVG_DAILY_VOL or avg_turnover < MIN_DAILY_TURNOVER:
-                    continue
-
-                pct_change = ((ltp - prev_close) / prev_close) * 100
-                expected_vol = avg_vol * progress
-                vol_ratio = (
-                    float(today_row["Volume"]) / expected_vol if expected_vol > 0 else 0
-                )
-                near_high = (day_high - ltp) / day_high <= 0.015
-
-                clean_sym = sym.replace(".NS", "")
-                item = {
-                    "symbol": clean_sym,
-                    "ltp": ltp,
-                    "pct": pct_change,
-                    "vol_x": vol_ratio,
-                    "turnover_cr": (float(today_row["Volume"]) * ltp) / 1e7,
-                }
-                all_movers.append(item)
-
-                if (
-                    MIN_PCT_CHANGE <= pct_change <= MAX_PCT_CHANGE
-                    and vol_ratio >= MIN_VOL_RATIO
-                    and near_high
-                    and clean_sym not in sent_today
-                ):
-                    hot_hits.append(item)
-            except Exception:
-                continue
-
-        time.sleep(0.3)
-
-    # Sort by turnover + momentum so solid liquid leaders appear on top
-    hot_hits.sort(key=lambda x: (x["pct"], x["turnover_cr"]), reverse=True)
-    all_movers.sort(key=lambda x: x["pct"], reverse=True)
-    return hot_hits, all_movers, len(symbols)
-
-
-def format_list(title: str, stocks: list, total_scanned: int) -> str:
-    lines = [
-        f"{title}",
-        f"<i>Scanned {total_scanned} Nifty 500 liquid stocks (₹25Cr+ avg turnover)</i>\n",
-    ]
-    for s in stocks[:10]:
-        tv = f"https://www.tradingview.com/chart/?symbol=NSE:{s['symbol']}"
-        sign = "+" if s["pct"] >= 0 else ""
-        lines.append(
-            f"• <b>{s['symbol']}</b> — ₹{s['ltp']:.2f} "
-            f"(<b>{sign}{s['pct']:.2f}%</b> | {s['vol_x']:.1f}x Vol | ₹{s['turnover_cr']:.0f}Cr) "
-            f"<a href='{tv}'>Chart</a>"
-        )
-    lines.append("\n⚡ Kite app pe live LTP aur GTT SL check kar le.")
-    return "\n".join(lines)
-
-
-if __name__ == "__main__":
-    hot, all_movers, total = scan_stocks()
-
-    if TEST_MODE:
-        clean_test = [s for s in all_movers if s["pct"] <= MAX_PCT_CHANGE][:10]
-        msg = format_list(
-            "🧪 <b>TEST ALERT — Top Liquid Movers Under ₹1,000</b>",
-            clean_test or all_movers[:10],
-            total,
-        )
-        send_telegram(msg)
-    elif hot:
-        send_telegram(
-            format_list("🔥 <b>HOT NSE STOCKS (Under ₹1,000)</b>", hot, total)
-        )
-        sent = load_sent_today()
-        sent.update(s["symbol"] for s in hot[:10])
-        save_sent_today(sent)
+    resp.raise_
