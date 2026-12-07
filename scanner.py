@@ -21,14 +21,17 @@ TEST_MODE = os.getenv("TEST_MODE", "false").lower() == "true" or "--test" in sys
 
 STATE_FILE = Path("sent_today.json")
 CACHE_FILE = Path("symbols_cache.json")
+UNIVERSE_TAG = "NIFTY500"
 
+# Clean, liquid, actionable breakout filters
 MIN_PRICE = 50.0
 MAX_PRICE = 1000.0
 MIN_PCT_CHANGE = 2.5
+MAX_PCT_CHANGE = 9.0            # Already +10-15% bhaage hue circuit stocks ignore
 MIN_VOL_RATIO = 1.5
-MIN_AVG_DAILY_VOL = 50_000
-MIN_DAILY_TURNOVER = 20_000_000
-BATCH_SIZE = 150
+MIN_AVG_DAILY_VOL = 300_000     # High liquidity (min 3 lakh shares/day avg)
+MIN_DAILY_TURNOVER = 250_000_000  # Min Rs 25 Cr avg daily turnover (no junk/micro-caps)
+BATCH_SIZE = 100
 
 HEADERS = {
     "User-Agent": (
@@ -38,11 +41,11 @@ HEADERS = {
     "Accept": "text/csv,text/plain,*/*",
 }
 
-# Primary: All NSE EQ stocks | Backup: Nifty 500 if NSE archive temporarily blocks
-NSE_EQUITY_URLS = [
-    "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
-    "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+# Dynamic Nifty 500 list (daily refreshed from official NSE)
+NIFTY500_URLS = [
+    "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
     "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+    "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
 ]
 
 
@@ -69,7 +72,7 @@ def parse_nse_csv(csv_text: str) -> list[str]:
     return sorted(set(symbols))
 
 
-def get_all_nse_symbols() -> list[str]:
+def get_dynamic_symbols() -> list[str]:
     today = today_ist_str()
     cached_symbols = []
 
@@ -77,29 +80,32 @@ def get_all_nse_symbols() -> list[str]:
         try:
             cache_data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
             cached_symbols = cache_data.get("symbols", [])
-            if cache_data.get("date") == today and len(cached_symbols) >= 100:
-                print(f"Using today's NSE list ({len(cached_symbols)} stocks).")
+            if (
+                cache_data.get("date") == today
+                and cache_data.get("universe") == UNIVERSE_TAG
+                and len(cached_symbols) >= 100
+            ):
                 return cached_symbols
         except Exception:
             pass
 
-    for url in NSE_EQUITY_URLS:
+    for url in NIFTY500_URLS:
         try:
             resp = requests.get(url, headers=HEADERS, timeout=25)
             resp.raise_for_status()
             symbols = parse_nse_csv(resp.text)
             if len(symbols) >= 100:
                 CACHE_FILE.write_text(
-                    json.dumps({"date": today, "symbols": symbols}),
+                    json.dumps(
+                        {"date": today, "universe": UNIVERSE_TAG, "symbols": symbols}
+                    ),
                     encoding="utf-8",
                 )
-                print(f"Daily refresh done: {len(symbols)} stocks from {url}")
                 return symbols
         except Exception as e:
             print(f"Source failed ({url}): {e}")
 
     if cached_symbols:
-        print(f"Fallback to previous cache ({len(cached_symbols)} stocks).")
         return cached_symbols
 
     raise RuntimeError("Could not fetch NSE symbol list.")
@@ -148,8 +154,8 @@ def send_telegram(msg: str):
     resp.raise_for_status()
 
 
-def scan_all_nse():
-    symbols = get_all_nse_symbols()
+def scan_stocks():
+    symbols = get_dynamic_symbols()
     progress = get_market_progress()
     sent_today = load_sent_today()
     hot_hits, all_movers = [], []
@@ -178,7 +184,9 @@ def scan_all_nse():
             if sym not in available:
                 continue
             try:
-                df = (data[sym] if is_multi else data).dropna(subset=["Close", "High", "Volume"])
+                df = (data[sym] if is_multi else data).dropna(
+                    subset=["Close", "High", "Volume"]
+                )
                 if len(df) < 10:
                     continue
 
@@ -193,12 +201,15 @@ def scan_all_nse():
                     continue
 
                 avg_vol = float(df["Volume"].iloc[-21:-1].mean())
-                if avg_vol < MIN_AVG_DAILY_VOL or (avg_vol * ltp) < MIN_DAILY_TURNOVER:
+                avg_turnover = avg_vol * ltp
+                if avg_vol < MIN_AVG_DAILY_VOL or avg_turnover < MIN_DAILY_TURNOVER:
                     continue
 
                 pct_change = ((ltp - prev_close) / prev_close) * 100
                 expected_vol = avg_vol * progress
-                vol_ratio = float(today_row["Volume"]) / expected_vol if expected_vol > 0 else 0
+                vol_ratio = (
+                    float(today_row["Volume"]) / expected_vol if expected_vol > 0 else 0
+                )
                 near_high = (day_high - ltp) / day_high <= 0.015
 
                 clean_sym = sym.replace(".NS", "")
@@ -212,7 +223,7 @@ def scan_all_nse():
                 all_movers.append(item)
 
                 if (
-                    pct_change >= MIN_PCT_CHANGE
+                    MIN_PCT_CHANGE <= pct_change <= MAX_PCT_CHANGE
                     and vol_ratio >= MIN_VOL_RATIO
                     and near_high
                     and clean_sym not in sent_today
@@ -221,9 +232,10 @@ def scan_all_nse():
             except Exception:
                 continue
 
-        time.sleep(0.5)
+        time.sleep(0.3)
 
-    hot_hits.sort(key=lambda x: (x["pct"], x["vol_x"]), reverse=True)
+    # Sort by turnover + momentum so solid liquid leaders appear on top
+    hot_hits.sort(key=lambda x: (x["pct"], x["turnover_cr"]), reverse=True)
     all_movers.sort(key=lambda x: x["pct"], reverse=True)
     return hot_hits, all_movers, len(symbols)
 
@@ -231,14 +243,14 @@ def scan_all_nse():
 def format_list(title: str, stocks: list, total_scanned: int) -> str:
     lines = [
         f"{title}",
-        f"<i>Scanned {total_scanned} NSE EQ stocks (daily refreshed)</i>\n",
+        f"<i>Scanned {total_scanned} Nifty 500 liquid stocks (₹25Cr+ avg turnover)</i>\n",
     ]
-    for s in stocks[:12]:
+    for s in stocks[:10]:
         tv = f"https://www.tradingview.com/chart/?symbol=NSE:{s['symbol']}"
         sign = "+" if s["pct"] >= 0 else ""
         lines.append(
             f"• <b>{s['symbol']}</b> — ₹{s['ltp']:.2f} "
-            f"(<b>{sign}{s['pct']:.2f}%</b> | {s['vol_x']:.1f}x Vol | ₹{s['turnover_cr']:.1f}Cr) "
+            f"(<b>{sign}{s['pct']:.2f}%</b> | {s['vol_x']:.1f}x Vol | ₹{s['turnover_cr']:.0f}Cr) "
             f"<a href='{tv}'>Chart</a>"
         )
     lines.append("\n⚡ Kite app pe live LTP aur GTT SL check kar le.")
@@ -246,20 +258,20 @@ def format_list(title: str, stocks: list, total_scanned: int) -> str:
 
 
 if __name__ == "__main__":
-    hot, all_movers, total = scan_all_nse()
+    hot, all_movers, total = scan_stocks()
 
     if TEST_MODE:
-        if all_movers:
-            msg = format_list("🧪 <b>TEST ALERT — Top Movers Under ₹1,000</b>", all_movers[:10], total)
-        else:
-            msg = f"🧪 <b>Bot Connected!</b> Scanned {total} stocks (no movers matched right now)."
+        clean_test = [s for s in all_movers if s["pct"] <= MAX_PCT_CHANGE][:10]
+        msg = format_list(
+            "🧪 <b>TEST ALERT — Top Liquid Movers Under ₹1,000</b>",
+            clean_test or all_movers[:10],
+            total,
+        )
         send_telegram(msg)
-        print("Test alert sent successfully!")
     elif hot:
-        send_telegram(format_list("🔥 <b>HOT NSE STOCKS (Under ₹1,000)</b>", hot, total))
+        send_telegram(
+            format_list("🔥 <b>HOT NSE STOCKS (Under ₹1,000)</b>", hot, total)
+        )
         sent = load_sent_today()
-        sent.update(s["symbol"] for s in hot[:12])
+        sent.update(s["symbol"] for s in hot[:10])
         save_sent_today(sent)
-        print(f"Sent alert for {len(hot[:12])} hot stocks.")
-    else:
-        print(f"Scanned {total} stocks. No new hot breakouts right now.")
