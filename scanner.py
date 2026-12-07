@@ -27,10 +27,10 @@ UNIVERSE_TAG = "NIFTY500"
 MIN_PRICE = 50.0
 MAX_PRICE = 1000.0
 MIN_PCT_CHANGE = 2.0
-MAX_PCT_CHANGE = 8.5            # Avoid already-exhausted / upper-circuit moves
+MAX_PCT_CHANGE = 8.5
 MIN_VOL_RATIO = 1.5
-MIN_RSI = 55.0                  # Momentum building
-MAX_RSI = 72.0                  # Not overbought yet (room to run for 1 week)
+MIN_RSI = 55.0
+MAX_RSI = 72.0
 MIN_AVG_DAILY_VOL = 300_000
 MIN_DAILY_TURNOVER = 250_000_000  # Min Rs 25 Cr avg daily turnover
 BATCH_SIZE = 100
@@ -151,4 +151,196 @@ def send_telegram(msg: str):
         },
         timeout=15,
     )
-    resp.raise_
+    resp.raise_for_status()
+
+
+def compute_rsi_and_atr(df: pd.DataFrame):
+    close, high, low = df["Close"], df["High"], df["Low"]
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    last_gain, last_loss = float(gain.iloc[-1]), float(loss.iloc[-1])
+    if last_loss == 0:
+        rsi = 100.0 if last_gain > 0 else 50.0
+    else:
+        rsi = 100.0 - (100.0 / (1.0 + (last_gain / last_loss)))
+
+    prev_c = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_c).abs(), (low - prev_c).abs()], axis=1
+    ).max(axis=1)
+    atr = float(tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1])
+    return rsi, atr
+
+
+def scan_stocks():
+    symbols = get_dynamic_symbols()
+    progress = get_market_progress()
+    sent_today = load_sent_today()
+    hot_hits, all_swing = [], []
+
+    for idx in range(0, len(symbols), BATCH_SIZE):
+        batch = symbols[idx : idx + BATCH_SIZE]
+        try:
+            data = yf.download(
+                batch,
+                period="1y",
+                interval="1d",
+                group_by="ticker",
+                progress=False,
+                threads=True,
+            )
+        except Exception:
+            continue
+
+        if data.empty:
+            continue
+
+        is_multi = isinstance(data.columns, pd.MultiIndex)
+        available = set(data.columns.get_level_values(0)) if is_multi else {batch[0]}
+
+        for sym in batch:
+            if sym not in available:
+                continue
+            try:
+                df = (data[sym] if is_multi else data).dropna(
+                    subset=["Close", "High", "Low", "Volume"]
+                )
+                if len(df) < 60:
+                    continue
+
+                close = df["Close"]
+                today_row = df.iloc[-1]
+                prev_close = float(df.iloc[-2]["Close"])
+                ltp = float(today_row["Close"])
+                day_high = float(today_row["High"])
+                if prev_close <= 0 or day_high <= 0:
+                    continue
+
+                if not (MIN_PRICE <= ltp <= MAX_PRICE):
+                    continue
+
+                avg_vol = float(df["Volume"].iloc[-21:-1].mean())
+                if avg_vol < MIN_AVG_DAILY_VOL or (avg_vol * ltp) < MIN_DAILY_TURNOVER:
+                    continue
+
+                ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+                ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+                ema200 = (
+                    float(close.ewm(span=200, adjust=False).mean().iloc[-1])
+                    if len(df) >= 200
+                    else ema50
+                )
+                rsi, atr = compute_rsi_and_atr(df)
+
+                pct_change = ((ltp - prev_close) / prev_close) * 100
+                expected_vol = avg_vol * progress
+                vol_ratio = (
+                    float(today_row["Volume"]) / expected_vol if expected_vol > 0 else 0
+                )
+
+                high_20d = float(df["High"].iloc[-21:-1].max())
+                near_day_high = (day_high - ltp) / day_high <= 0.02
+                near_20d_high = ltp >= (high_20d * 0.97)
+                uptrend = ltp > ema20 > ema50
+
+                score = 0
+                if uptrend:
+                    score += 2
+                if ltp > ema200:
+                    score += 1
+                if MIN_RSI <= rsi <= MAX_RSI:
+                    score += 2
+                if vol_ratio >= MIN_VOL_RATIO:
+                    score += 2
+                if near_20d_high:
+                    score += 2
+                if near_day_high:
+                    score += 1
+
+                raw_sl = ltp - (1.5 * atr)
+                sl = max(ltp * 0.935, min(ltp * 0.975, raw_sl))
+                risk = ltp - sl
+                target_1w = ltp + (2.0 * risk)
+
+                clean_sym = sym.replace(".NS", "")
+                item = {
+                    "symbol": clean_sym,
+                    "ltp": ltp,
+                    "pct": pct_change,
+                    "vol_x": vol_ratio,
+                    "rsi": rsi,
+                    "sl": sl,
+                    "sl_pct": ((sl - ltp) / ltp) * 100,
+                    "target": target_1w,
+                    "tgt_pct": ((target_1w - ltp) / ltp) * 100,
+                    "score": score,
+                    "above_200": ltp > ema200,
+                }
+                all_swing.append(item)
+
+                if (
+                    uptrend
+                    and MIN_PCT_CHANGE <= pct_change <= MAX_PCT_CHANGE
+                    and MIN_RSI <= rsi <= MAX_RSI
+                    and vol_ratio >= MIN_VOL_RATIO
+                    and near_day_high
+                    and near_20d_high
+                    and clean_sym not in sent_today
+                ):
+                    hot_hits.append(item)
+            except Exception:
+                continue
+
+        time.sleep(0.3)
+
+    hot_hits.sort(key=lambda x: (x["score"], x["vol_x"], x["pct"]), reverse=True)
+    all_swing.sort(key=lambda x: (x["score"], x["pct"]), reverse=True)
+    return hot_hits, all_swing, len(symbols)
+
+
+def format_list(title: str, stocks: list, total_scanned: int) -> str:
+    lines = [
+        f"{title}",
+        f"<i>Nifty 500 Swing Scan ({total_scanned} stocks | EMA + RSI + Breakout)</i>\n",
+    ]
+    for s in stocks[:8]:
+        tv = f"https://www.tradingview.com/chart/?symbol=NSE:{s['symbol']}"
+        sign = "+" if s["pct"] >= 0 else ""
+        trend_tag = "Strong Uptrend" if s["above_200"] else "Mid Uptrend"
+        lines.append(
+            f"🟢 <b>{s['symbol']}</b> — ₹{s['ltp']:.2f} (<b>{sign}{s['pct']:.2f}%</b>) "
+            f"| Score: <b>{s['score']}/10</b>\n"
+            f"   RSI: {s['rsi']:.0f} | Vol: {s['vol_x']:.1f}x | {trend_tag}\n"
+            f"   🎯 1W Target: <b>₹{s['target']:.2f}</b> (+{s['tgt_pct']:.1f}%) | "
+            f"🛑 SL: <b>₹{s['sl']:.2f}</b> ({s['sl_pct']:.1f}%) | <a href='{tv}'>Chart</a>"
+        )
+    lines.append("\n⚡ Kite pe GTT (SL + Target) laga ke tension-free chhod de.")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    hot, all_swing, total = scan_stocks()
+
+    if TEST_MODE:
+        candidates = [
+            s for s in all_swing if 1.0 <= s["pct"] <= MAX_PCT_CHANGE
+        ][:8]
+        final_list = candidates or all_swing[:8]
+        if final_list:
+            msg = format_list(
+                "🧪 <b>TEST — Top 1-Week Swing Setups (Under ₹1,000)</b>",
+                final_list,
+                total,
+            )
+        else:
+            msg = f"🧪 <b>Bot Connected!</b> Scanned {total} stocks."
+        send_telegram(msg)
+    elif hot:
+        send_telegram(
+            format_list("🚀 <b>1-WEEK SWING BUY ALERTS (Under ₹1,000)</b>", hot, total)
+        )
+        sent = load_sent_today()
+        sent.update(s["symbol"] for s in hot[:8])
+        save_sent_today(sent)
+# END OF FILE
