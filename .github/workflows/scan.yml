@@ -2,7 +2,7 @@ name: NSE All-Stocks Hot Scanner
 
 on:
   schedule:
-    - cron: "*/15 4-9 * * 1-5" # 9:30 AM - 3:29 PM IST (Mon-Fri)
+    - cron: "0 4-9 * * 1-5" # Har 1 hr: 9:30 AM - 2:30 PM IST (12 PM - 5 PM SGT)
   workflow_dispatch:
     inputs:
       test_mode:
@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - name: Run Full NSE Scanner
+      - name: Run NSE Hot Scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
