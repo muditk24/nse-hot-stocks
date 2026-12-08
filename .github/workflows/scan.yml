@@ -2,7 +2,7 @@ name: NSE All-Stocks Hot Scanner
 
 on:
   schedule:
-    - cron: "0 4-9 * * 1-5" # Har 1 hr: 9:30 AM - 2:30 PM IST (12 PM - 5 PM SGT)
+    - cron: "17 4-9 * * 1-5" # Har 1 hr: 9:30 AM - 2:30 PM IST (12 PM - 5 PM SGT)
   workflow_dispatch:
     inputs:
       test_mode:
